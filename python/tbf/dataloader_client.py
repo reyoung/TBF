@@ -7,6 +7,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
 from .reader import TBFReader
@@ -19,10 +20,12 @@ class AsyncTBFBatchClient:
         local_rank: int,
         queue_size: int = 2,
         poll_interval_sec: float = 0.01,
+        record_selector: Callable[[int], list[int]] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.local_rank = local_rank
         self.poll_interval_sec = poll_interval_sec
+        self._record_selector = record_selector
 
         self._queue: queue.Queue[list[dict[str, Any]]] = queue.Queue(maxsize=queue_size)
         self._stop_event = threading.Event()
@@ -80,10 +83,9 @@ class AsyncTBFBatchClient:
     def _load_records(self, filename: str):
         with TBFReader(filename) as reader:
             os.unlink(filename)
-            out = []
-            for i in range(len(reader)):
-                out.append(reader[i])
-            return out
+            indices = self._record_selector(len(reader)) if self._record_selector is not None else range(len(reader))
+            out = [reader[i] for i in indices]
+        return out
 
     def _get_json(self, path_with_query: str) -> dict[str, object]:
         return self._request_json("GET", path_with_query)

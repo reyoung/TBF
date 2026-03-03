@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -69,6 +70,7 @@ class TBFBatchHTTPServer:
         for rank_dir in self.rank_dirs:
             rank_dir.mkdir(parents=True, exist_ok=True)
 
+        self._dataloader_iter = iter(dataloader_for_batch_id(0))
         self._lock = threading.RLock()
         self._state = _ServerState(
             window_start_batch_id=0,
@@ -165,6 +167,7 @@ class TBFBatchHTTPServer:
         if batch_id < 0:
             raise ValueError("batch_id must be >= 0")
         with self._lock:
+            self._dataloader_iter = iter(self.dataloader_for_batch_id(batch_id))
             self._state.window_start_batch_id = batch_id
             self._state.fetched_current_by_rank = [False for _ in range(self.local_rank_count)]
             self._state.current_batch_by_rank = [batch_id - 1 for _ in range(self.local_rank_count)]
@@ -180,14 +183,13 @@ class TBFBatchHTTPServer:
     def fetch_next(self, local_rank: int) -> str:
         self._validate_rank(local_rank)
         with self._lock:
-            self._prefetch_window_locked()
             batch_id = self._state.window_start_batch_id
             if self._state.fetched_current_by_rank[local_rank]:
                 raise _NotReadyError(f"local_rank={local_rank} already fetched batch_id={batch_id}; waiting other ranks")
 
             filename = self._rank_file(local_rank, batch_id)
             if not filename.exists():
-                self._ensure_rank_link_locked(local_rank, batch_id)
+                self._prefetch_window_locked()
 
             self._state.current_batch_by_rank[local_rank] = batch_id
             self._state.fetched_current_by_rank[local_rank] = True
@@ -195,7 +197,6 @@ class TBFBatchHTTPServer:
             if all(self._state.fetched_current_by_rank):
                 self._state.window_start_batch_id += 1
                 self._state.fetched_current_by_rank = [False for _ in range(self.local_rank_count)]
-                self._prefetch_window_locked()
 
             return str(filename)
 
@@ -212,10 +213,8 @@ class TBFBatchHTTPServer:
         return self.rank_dirs[local_rank] / f"batch_{batch_id}.tbf"
 
     def _to_records_result(self, batch_id: int) -> ToRecordsResult:
-        loader = self.dataloader_for_batch_id(batch_id)
-        iterator = iter(loader)
         try:
-            global_batch = next(iterator)
+            global_batch = next(self._dataloader_iter)
         except StopIteration as exc:
             raise ValueError(f"no data for batch_id={batch_id}") from exc
 
@@ -281,6 +280,11 @@ class TBFBatchHTTPServer:
         for batch_id in range(start, end):
             if batch_id == start:
                 skipped = {rank for rank, fetched in enumerate(self._state.fetched_current_by_rank) if fetched}
+                needed = [r for r in range(self.local_rank_count) if r not in skipped]
+                if all(self._rank_file(r, batch_id).exists() for r in needed):
+                    continue
                 self._materialize_batch_locked(batch_id, skip_ranks=skipped)
+                continue
+            if all(self._rank_file(r, batch_id).exists() for r in range(self.local_rank_count)):
                 continue
             self._materialize_batch_locked(batch_id)
